@@ -1,0 +1,158 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      with_audio:
+        description: "تضمين صوت الحصري (آية بآية) داخل الـ APK"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  RECITER: Husary_128kbps
+  AUDIO_CACHE_KEY: audio-husary-opus-18k-v1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      WITH_AUDIO: ${{ github.event_name != 'workflow_dispatch' || inputs.with_audio }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 1) أدوات الصوت وفك الضغط
+      - name: Install ffmpeg, unzip, curl
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg unzip curl zip
+
+      # فك ضغط المشروع تلقائياً (يدعم وجود مجلد Root أو الملفات مباشرة)
+      - name: Unzip project files
+        run: |
+          unzip -o Root.zip
+          if [ -d "Root" ]; then
+            cp -rf Root/* .
+            rm -rf Root
+          fi
+          chmod +x tools/fetch_audio.sh
+
+      # 2) الصوت: استرجاع من الكاش، وإلا تحميل + ضغط إلى Opus (مرة واحدة فقط)
+      - name: Restore cached audio
+        id: audiocache
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: app/src/main/assets/audio
+          key: ${{ env.AUDIO_CACHE_KEY }}
+
+      - name: Download Husary (ayah by ayah) and compress to Opus
+        if: env.WITH_AUDIO == 'true' && steps.audiocache.outputs.cache-hit != 'true'
+        run: bash tools/fetch_audio.sh
+
+      - name: Save audio cache
+        if: env.WITH_AUDIO == 'true' && steps.audiocache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: app/src/main/assets/audio
+          key: ${{ env.AUDIO_CACHE_KEY }}
+
+      - name: Audio summary and zip (for reuse in other projects)
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          mkdir -p dist
+          echo "ملفات opus: $(find app/src/main/assets/audio -name '*.opus' | wc -l)"
+          du -sh app/src/main/assets/audio
+          (cd app/src/main/assets && zip -q -0 -r "$GITHUB_WORKSPACE/dist/husary-opus-audio.zip" audio -i 'audio/*.opus')
+          ls -lh dist/husary-opus-audio.zip
+
+      - name: Upload audio folder artifact
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: husary-opus-audio
+          path: dist/husary-opus-audio.zip
+          retention-days: 30
+          if-no-files-found: error
+
+      # 3) بيئة البناء
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Verify APK (manifest, signature, data and audio files)
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -n1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          ls -lh "$APK"
+          "$BT/aapt2" dump badging "$APK" | grep -E "^package|sdkVersion|targetSdkVersion|application-label:|launchable-activity"
+          "$BT/apksigner" verify --verbose "$APK" | head -n 8
+          unzip -l "$APK" | grep -E "assets/(quran|tafsir|mutashabihat)\.json|AndroidManifest.xml|classes.*\.dex|ic_launcher"
+          echo "opus files inside APK: $(unzip -l "$APK" | grep -c 'assets/audio/.*\.opus' || true)"
+          mkdir -p dist
+          cp "$APK" dist/QuranApp-V3-debug.apk
+          (cd dist && sha256sum QuranApp-V3-debug.apk | tee SHA256.txt)
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuranApp-debug-apk
+          path: dist/QuranApp-V3-debug.apk
+          if-no-files-found: error
+
+      - name: Publish direct-download release
+        if: github.event_name != 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILES="dist/QuranApp-V3-debug.apk dist/SHA256.txt"
+          [ -f dist/husary-opus-audio.zip ] && FILES="$FILES dist/husary-opus-audio.zip"
+          gh release create "build-${{ github.run_number }}" $FILES \
+            --title "القرآن الكريم V3 — build ${{ github.run_number }}" \
+            --notes "ملف APK مباشر مع صوت الحصري (Opus). احذف أي نسخة سابقة موقّعة بمفتاح مختلف أولاً." \
+            --target "${{ github.sha }}"
+
+  smoke-test:
+    needs: build
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [21, 28, 34]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: QuranApp-debug-apk
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          target: default
+          script: |
+            adb install -r QuranApp-V3-debug.apk
+            adb shell monkey -p com.quranapp -c android.intent.category.LAUNCHER 1
+            sleep 10
+            adb logcat -d -s AndroidRuntime:E > crash.txt
+            cat crash.txt
+            ! grep -q "FATAL EXCEPTION" crash.txt
